@@ -42,15 +42,64 @@ class InnerTubeClient {
         })
     }
 
-    private fun androidMusicContext(): JSONObject = JSONObject().apply {
-        put("client", JSONObject().apply {
-            put("clientName", "ANDROID_MUSIC")
-            put("clientVersion", "7.21.50")
+    private data class PlayerClientProfile(
+        val name: String,
+        val id: String,
+        val version: String,
+        val userAgent: String,
+        val host: String,
+        val extraFields: JSONObject.() -> Unit = {}
+    )
+
+    private val playerProfiles = listOf(
+        PlayerClientProfile(
+            name = "ANDROID_VR",
+            id = "28",
+            version = "1.60.19",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            host = "https://www.youtube.com"
+        ) {
+            put("deviceMake", "Oculus")
+            put("deviceModel", "Quest 3")
+            put("androidSdkVersion", 32)
+            put("osName", "Android")
+            put("osVersion", "12L")
+        },
+        PlayerClientProfile(
+            name = "IOS",
+            id = "5",
+            version = "20.10.4",
+            userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            host = "https://www.youtube.com"
+        ) {
+            put("deviceMake", "Apple")
+            put("deviceModel", "iPhone16,2")
+            put("osName", "iPhone")
+            put("osVersion", "18.3.2.22D82")
+        },
+        PlayerClientProfile(
+            name = "ANDROID",
+            id = "3",
+            version = "20.10.38",
+            userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            host = "https://www.youtube.com"
+        ) {
             put("androidSdkVersion", 34)
-            put("hl", "en")
-            put("gl", "US")
-        })
-    }
+            put("osName", "Android")
+            put("osVersion", "14")
+        },
+        PlayerClientProfile(
+            name = "ANDROID_MUSIC",
+            id = "21",
+            version = "8.05.51",
+            userAgent = "com.google.android.apps.youtube.music/8.05.51 (Linux; U; Android 14) gzip",
+            host = "https://music.youtube.com"
+        ) {
+            put("androidSdkVersion", 34)
+            put("osName", "Android")
+            put("osVersion", "14")
+        }
+    )
 
     suspend fun searchSongs(query: String): Result<List<Track>> = withContext(Dispatchers.IO) {
         runCatching {
@@ -79,52 +128,113 @@ class InnerTubeClient {
 
     suspend fun resolveAudioStream(videoId: String): Result<StreamInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val payload = JSONObject().apply {
-                put("context", androidMusicContext())
-                put("videoId", videoId)
-                put("contentCheckOk", true)
-                put("racyCheckOk", true)
-            }
+            val reasons = mutableListOf<String>()
 
-            val req = Request.Builder()
-                .url("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip")
-                .header("Origin", "https://music.youtube.com")
-                .post(payload.toString().toRequestBody(jsonType))
-                .build()
-
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("Player HTTP ${resp.code}")
-                val root = JSONObject(resp.body?.string().orEmpty())
-                val streamingData = root.optJSONObject("streamingData")
-                    ?: error("No playable stream returned")
-                val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: JSONArray()
-
-                var bestUrl: String? = null
-                var bestMime = "audio/mp4"
-                var bestBitrate = 0
-
-                for (i in 0 until adaptive.length()) {
-                    val fmt = adaptive.optJSONObject(i) ?: continue
-                    val mime = fmt.optString("mimeType")
-                    val url = fmt.optString("url")
-                    if (mime.startsWith("audio/") && url.isNotBlank()) {
-                        val bitrate = fmt.optInt("bitrate", 0)
-                        if (bitrate > bestBitrate) {
-                            bestBitrate = bitrate
-                            bestUrl = url
-                            bestMime = mime.substringBefore(";")
-                        }
-                    }
+            for (profile in playerProfiles) {
+                val clientObj = JSONObject().apply {
+                    put("clientName", profile.name)
+                    put("clientVersion", profile.version)
+                    put("hl", "en")
+                    put("gl", "US")
+                    profile.extraFields(this)
+                }
+                val payload = JSONObject().apply {
+                    put("context", JSONObject().apply { put("client", clientObj) })
+                    put("videoId", videoId)
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
                 }
 
-                val finalUrl = bestUrl ?: error("Stream URL missing or cipher-protected")
-                StreamInfo(
-                    url = finalUrl,
-                    mimeType = bestMime,
-                    bitrateKbps = bestBitrate / 1000
-                )
+                val req = Request.Builder()
+                    .url("${profile.host}/youtubei/v1/player?prettyPrint=false")
+                    .header("User-Agent", profile.userAgent)
+                    .header("X-YouTube-Client-Name", profile.id)
+                    .header("X-YouTube-Client-Version", profile.version)
+                    .header("Origin", profile.host)
+                    .post(payload.toString().toRequestBody(jsonType))
+                    .build()
+
+                val stream = runCatching {
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            reasons.add("${profile.name}: HTTP ${resp.code}")
+                            return@use null
+                        }
+                        val root = JSONObject(resp.body?.string().orEmpty())
+                        val streamingData = root.optJSONObject("streamingData")
+                        if (streamingData == null) {
+                            val ps = root.optJSONObject("playabilityStatus")
+                            val status = ps?.optString("status").orEmpty().ifBlank { "NO_STREAM" }
+                            val reason = ps?.optString("reason").orEmpty()
+                            reasons.add("${profile.name}: $status" + if (reason.isNotBlank()) " ($reason)" else "")
+                            return@use null
+                        }
+
+                        var bestUrl: String? = null
+                        var bestMime = "audio/mp4"
+                        var bestBitrate = 0
+
+                        // 1. Prefer direct audio-only adaptive formats
+                        val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: JSONArray()
+                        for (i in 0 until adaptive.length()) {
+                            val fmt = adaptive.optJSONObject(i) ?: continue
+                            val mime = fmt.optString("mimeType")
+                            val url = fmt.optString("url")
+                            if (mime.startsWith("audio/") && url.isNotBlank()) {
+                                val bitrate = fmt.optInt("bitrate", 0)
+                                if (bitrate > bestBitrate) {
+                                    bestBitrate = bitrate
+                                    bestUrl = url
+                                    bestMime = mime.substringBefore(";")
+                                }
+                            }
+                        }
+
+                        // 2. Fallback to progressive formats (e.g. MP4 format 18) if no direct audio URL
+                        if (bestUrl == null) {
+                            val formats = streamingData.optJSONArray("formats") ?: JSONArray()
+                            for (i in 0 until formats.length()) {
+                                val fmt = formats.optJSONObject(i) ?: continue
+                                val url = fmt.optString("url")
+                                val mime = fmt.optString("mimeType").substringBefore(";").ifBlank { "video/mp4" }
+                                if (url.isNotBlank()) {
+                                    bestUrl = url
+                                    bestMime = mime
+                                    bestBitrate = fmt.optInt("bitrate", 0)
+                                    break
+                                }
+                            }
+                        }
+
+                        // 3. Fallback to HLS manifest URL if present
+                        if (bestUrl == null) {
+                            val hls = streamingData.optString("hlsManifestUrl")
+                            if (hls.isNotBlank()) {
+                                bestUrl = hls
+                                bestMime = "application/x-mpegURL"
+                            }
+                        }
+
+                        if (bestUrl != null) {
+                            StreamInfo(
+                                url = bestUrl,
+                                mimeType = bestMime,
+                                bitrateKbps = bestBitrate / 1000
+                            )
+                        } else {
+                            reasons.add("${profile.name}: cipher-protected")
+                            null
+                        }
+                    }
+                }.getOrElse { e ->
+                    reasons.add("${profile.name}: ${e.message ?: "error"}")
+                    null
+                }
+
+                if (stream != null) return@runCatching stream
             }
+
+            error(reasons.joinToString(" | ").ifBlank { "No playable stream returned" })
         }
     }
 
