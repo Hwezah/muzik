@@ -69,7 +69,12 @@ class PlayerController(
         override fun onPlayerError(error: PlaybackException) {
             _isBuffering.value = false
             _isPlaying.value = false
-            _statusMessage.value = "Playback error: ${error.errorCodeName}"
+            val detail = error.cause?.message?.take(80)
+            _statusMessage.value = if (!detail.isNullOrBlank()) {
+                "Playback error: $detail"
+            } else {
+                "Playback error: ${error.errorCodeName}"
+            }
         }
     }
 
@@ -123,6 +128,7 @@ class PlayerController(
                         .setMediaMetadata(metadata)
                         .build()
 
+                    MusicService.activeUserAgent = stream.userAgent
                     _streamQuality.value = if (stream.bitrateKbps > 0) "Audio ${stream.bitrateKbps} kbps" else stream.mimeType
                     mc.setMediaItem(item)
                     mc.prepare()

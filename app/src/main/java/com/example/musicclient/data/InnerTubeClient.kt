@@ -219,7 +219,8 @@ class InnerTubeClient {
                             StreamInfo(
                                 url = bestUrl,
                                 mimeType = bestMime,
-                                bitrateKbps = bestBitrate / 1000
+                                bitrateKbps = bestBitrate / 1000,
+                                userAgent = profile.userAgent
                             )
                         } else {
                             reasons.add("${profile.name}: cipher-protected")
